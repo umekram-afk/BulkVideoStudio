@@ -124,6 +124,9 @@ class Manager:
         self.ctls = {}
         self.deferred = {}
         self.startup_retries = {}
+        # Set by the server when it can perform a safe restart between queued jobs.
+        self.restart_callback = None
+        self.restarting = False
         self.paused = bool(core.kv_get("paused", False))
         self.resetting = False
         self.stopping = False
@@ -136,6 +139,7 @@ class Manager:
             if self.dispatcher and self.dispatcher.is_alive():
                 return
             self.stop_evt.clear()
+            self.restarting = False
             self.dispatcher = threading.Thread(
                 target=self._dispatch_loop, name="studio-dispatcher", daemon=True
             )
@@ -154,7 +158,7 @@ class Manager:
         while not self.stop_evt.is_set():
             launched = 0
             with self.changed:
-                if self.paused or self.resetting or self.stopping:
+                if self.paused or self.resetting or self.stopping or self.restarting:
                     self.changed.wait(timeout=0.25)
                     continue
 
@@ -283,6 +287,7 @@ class Manager:
             except Exception:
                 pass
         finally:
+            restart_after_cleanup = False
             try:
                 shutil.rmtree(tmp_dir(path), ignore_errors=True)
             except Exception:
@@ -321,7 +326,32 @@ class Manager:
                                  f"Could not finalize batch timing: {exc}")
                     except Exception:
                         pass
+
+                # Restart only at a clean boundary: no active workers remain,
+                # but this batch still has pending projects to process.
+                if (not self.ctls and not self.resetting and not self.stopping
+                        and not self.stop_evt.is_set() and self.restart_callback):
+                    pending = core.db(
+                        "SELECT COUNT(*) n FROM projects WHERE status='pending'"
+                    )[0]["n"]
+                    if pending:
+                        self.restarting = True
+                        restart_after_cleanup = True
                 self.changed.notify_all()
+
+            if restart_after_cleanup:
+                try:
+                    core.log("info", "", "batch_restart",
+                             "Restarting application between projects to resume the remaining queue")
+                    callback = self.restart_callback
+                    if callback:
+                        callback()
+                except Exception as exc:
+                    with self.changed:
+                        self.restarting = False
+                        self.changed.notify_all()
+                    core.log("error", name, "batch_restart",
+                             f"Could not request safe application restart: {exc}")
 
     def enqueue(self, paths=None, force=False):
         with self.changed:
