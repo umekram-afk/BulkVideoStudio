@@ -163,7 +163,10 @@ class Manager:
                     continue
 
                 try:
-                    limit = max(1, min(MAX_THREADS, int(core.load_settings()["batch"]["workers"])))
+                    configured_limit = max(1, min(MAX_THREADS, int(core.load_settings()["batch"]["workers"])))
+                    # Automatic process restart is deliberately one-project-at-a-time:
+                    # restarting while another render is active would interrupt it.
+                    limit = 1 if self.restart_callback is not None else configured_limit
                     slots = max(0, limit - len(self.ctls))
                     if slots:
                         pending = core.db(
