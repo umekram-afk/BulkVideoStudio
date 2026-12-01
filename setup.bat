@@ -15,7 +15,7 @@ if not defined PY_CMD (
   set "PY_EXE=%LocalAppData%\Programs\Python\Python314\python.exe"
   if exist "%LocalAppData%\Programs\Python\Python314\python.exe" (
     "%LocalAppData%\Programs\Python\Python314\python.exe" -c "import sys; sys.exit(0 if sys.version_info[:3] == (3,14,7) else 1)" >nul 2>nul
-    if not errorlevel 1 set "PY_CMD=\"%LocalAppData%\Programs\Python\Python314\python.exe\""
+    if not errorlevel 1 set "PY_CMD="%LocalAppData%\Programs\Python\Python314\python.exe""
   )
 )
 
@@ -27,7 +27,7 @@ if not defined PY_CMD (
     echo Download Python 3.14.7 from https://www.python.org/downloads/release/python-3147/ and run setup.bat again.
     pause & exit /b 1
   )
-  if exist "%LocalAppData%\Programs\Python\Python314\python.exe" set "PY_CMD=\"%LocalAppData%\Programs\Python\Python314\python.exe\""
+  if exist "%LocalAppData%\Programs\Python\Python314\python.exe" set "PY_CMD="%LocalAppData%\Programs\Python\Python314\python.exe""
 )
 
 if not defined PY_CMD (
