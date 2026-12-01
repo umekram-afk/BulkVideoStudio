@@ -1,2 +1,4 @@
+# Python runtime used for this installation: 3.14.7
+# This is documentation only; pip requirements files cannot enforce Python versions.
 faster-whisper @ git+https://github.com/SYSTRAN/faster-whisper.git@2ce7f9d
 av==19.0.2
