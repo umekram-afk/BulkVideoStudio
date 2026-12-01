@@ -57,7 +57,18 @@ if errorlevel 1 (
   echo [ERROR] Dependency installation failed. Check your internet connection and run setup.bat again.
   pause & exit /b 1
 )
-echo [OK] Python packages installed.
+rem Ensure the patched Faster-Whisper build is installed even if PyPI 1.2.1 is already present.
+python -m pip install --force-reinstall --no-deps "faster-whisper @ https://github.com/SYSTRAN/faster-whisper/archive/2ce7f9d.zip"
+if errorlevel 1 (
+  echo [ERROR] Could not install the Faster-Whisper PyAV 19 compatibility fix.
+  pause & exit /b 1
+)
+python -c "import av; from faster_whisper import WhisperModel; from faster_whisper.audio import _AV_OPEN_KWARGS; print('PyAV', av.__version__, '| Faster-Whisper PyAV compatibility:', 'OK' if (int(av.__version__.split('.')[0]) < 19 or 'metadata_errors' not in _AV_OPEN_KWARGS) else 'FAILED'); raise SystemExit(0 if (int(av.__version__.split('.')[0]) < 19 or 'metadata_errors' not in _AV_OPEN_KWARGS) else 1)"
+if errorlevel 1 (
+  echo [ERROR] Faster-Whisper and PyAV compatibility check failed.
+  pause & exit /b 1
+)
+echo [OK] Python packages and local transcription compatibility verified.
 
 rem ---- 4. FFmpeg (full build with libass for captions)
 echo Checking FFmpeg and libass support...
