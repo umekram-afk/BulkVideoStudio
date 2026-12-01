@@ -7,4 +7,8 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
-    serve(a.port, not a.no_browser)
+    open_browser = not a.no_browser
+    while serve(a.port, open_browser):
+        # A queued batch requested a controlled restart after a project finished.
+        # Keep the existing browser tab; it reconnects to the same local URL.
+        open_browser = False
