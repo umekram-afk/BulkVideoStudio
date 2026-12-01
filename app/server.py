@@ -627,6 +627,15 @@ def serve(port=8765, open_browser=True):
     if not srv:
         raise SystemExit("No free port found")
     srv.daemon_threads = True
+    restart_requested = threading.Event()
+
+    def request_safe_restart():
+        # Do not block the finishing worker on shutdown(): serve() must be able
+        # to leave serve_forever() before it joins that worker.
+        restart_requested.set()
+        threading.Thread(target=srv.shutdown, name="studio-safe-restart", daemon=True).start()
+
+    worker.manager.restart_callback = request_safe_restart
     url = f"http://localhost:{srv.server_port}/"
     print(f"Local Bulk Video Production Studio running at {url}  (Ctrl+C to stop)")
     resumed = core.db("SELECT COUNT(*) n FROM projects WHERE status='pending'")[0]["n"]
@@ -639,6 +648,7 @@ def serve(port=8765, open_browser=True):
     except KeyboardInterrupt:
         pass
     finally:
+        worker.manager.restart_callback = None
         worker.manager.shutdown()
         # Keep the instance lock until all render workers have actually exited.
         # If a worker cannot stop, retaining the lock is safer than allowing a
@@ -656,3 +666,4 @@ def serve(port=8765, open_browser=True):
         srv.server_close()
         if workers_stopped:
             _release_instance_lock()
+    return restart_requested.is_set()
