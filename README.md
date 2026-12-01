@@ -8,12 +8,10 @@ synchronised captions. Hundreds of projects per batch. No cloud, no paid APIs; w
 
 1. **Python 3.10 or newer** - https://www.python.org/downloads/ . In the installer tick **"Add python.exe to PATH"**.
 2. **Unzip** this folder anywhere (e.g. `C:\BulkVideoStudio`). Avoid folders that need admin rights.
-3. **FFmpeg** (the video engine). Choose one:
-   - Open *Command Prompt* and run `winget install Gyan.FFmpeg`, then close and reopen it; **or**
-   - Download `ffmpeg-release-full` from https://www.gyan.dev/ffmpeg/builds/ , unpack it, and copy its `bin` folder to
-     `ffmpeg\bin` inside this folder so that `ffmpeg\bin\ffmpeg.exe` and `ffmpeg\bin\ffprobe.exe` exist.
-4. **Double-click `setup.bat`.** It checks Python and FFmpeg, creates a virtual environment, installs the one Python
-   dependency (`faster-whisper`), and offers to download the transcription model (~150 MB) so it works offline.
+3. **Double-click `setup.bat`.** It installs Python 3.14.7 if needed, installs the official Gyan full FFmpeg build
+   (including libass for captions) if needed, creates a virtual environment, installs the Python dependencies, and
+   offers to download the transcription model (~150 MB) so it works offline. FFmpeg installation uses Windows
+   `winget` (App Installer); no manual FFmpeg download or 7-Zip extraction is needed.
 
 ## 2. Run
 
