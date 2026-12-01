@@ -655,12 +655,23 @@ def serve(port=8765, open_browser=True):
         # second process to recover rows that may still belong to this process.
         workers_stopped = True
         try:
-            worker.manager._wait_for_idle(timeout=180)
+            # The finishing worker has released its queue slot before requesting
+            # restart. Join every remaining job thread before replacing the process.
+            job_threads = list(worker.manager.job_threads)
+            worker.manager._wait_for_idle(timeout=180, threads=job_threads)
+
+            # The dispatcher can still be alive briefly after stop_evt is set.
+            # Do not release the instance lock or relaunch until it has exited.
+            dispatcher = worker.manager.dispatcher
+            if dispatcher and dispatcher is not threading.current_thread():
+                dispatcher.join(timeout=30)
+                if dispatcher.is_alive():
+                    raise RuntimeError("Queue dispatcher did not stop within 30 seconds")
         except Exception as exc:
             workers_stopped = False
             try:
                 core.log("error", "", "worker_failure",
-                         f"Workers did not stop before server shutdown; retaining instance lock: {exc}")
+                         f"Background threads did not stop before server shutdown; retaining instance lock: {exc}")
             except Exception:
                 pass
         srv.server_close()
