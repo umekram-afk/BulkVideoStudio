@@ -6,28 +6,46 @@ echo  Local Bulk Video Production Studio - setup
 echo ============================================================
 echo.
 
-rem ---- 1. Python
-set "PY="
-python --version >nul 2>nul && set "PY=python"
-if not defined PY ( py -3 --version >nul 2>nul && set "PY=py -3" )
-if not defined PY (
-  echo [ERROR] Python was not found.
-  echo   Install Python 3.10 or newer from https://www.python.org/downloads/
-  echo   IMPORTANT: tick "Add python.exe to PATH" in the installer, then run setup.bat again.
+rem ---- 1. Require the exact Python runtime used by this project
+set "PY_CMD="
+py -3.14 -c "import sys; sys.exit(0 if sys.version_info[:3] == (3,14,7) else 1)" >nul 2>nul
+if not errorlevel 1 set "PY_CMD=py -3.14"
+
+if not defined PY_CMD (
+  set "PY_EXE=%LocalAppData%\Programs\Python\Python314\python.exe"
+  if exist "%LocalAppData%\Programs\Python\Python314\python.exe" (
+    "%LocalAppData%\Programs\Python\Python314\python.exe" -c "import sys; sys.exit(0 if sys.version_info[:3] == (3,14,7) else 1)" >nul 2>nul
+    if not errorlevel 1 set "PY_CMD=\"%LocalAppData%\Programs\Python\Python314\python.exe\""
+  )
+)
+
+if not defined PY_CMD (
+  echo [INFO] Python 3.14.7 was not found. Downloading and installing it...
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $url='https://www.python.org/ftp/python/3.14.7/python-3.14.7-amd64.exe'; $installer=Join-Path $env:TEMP 'python-3.14.7-amd64.exe'; Invoke-WebRequest -Uri $url -OutFile $installer; $p=Start-Process -FilePath $installer -ArgumentList '/quiet InstallAllUsers=0 PrependPath=0 Include_launcher=1 Include_pip=1 Include_tcltk=1 Include_test=0' -Wait -PassThru; if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw ('Python installer failed with exit code ' + $p.ExitCode) }; Remove-Item $installer -Force -ErrorAction SilentlyContinue"
+  if errorlevel 1 (
+    echo [ERROR] Automatic Python installation failed.
+    echo Download Python 3.14.7 from https://www.python.org/downloads/release/python-3147/ and run setup.bat again.
+    pause & exit /b 1
+  )
+  if exist "%LocalAppData%\Programs\Python\Python314\python.exe" set "PY_CMD=\"%LocalAppData%\Programs\Python\Python314\python.exe\""
+)
+
+if not defined PY_CMD (
+  echo [ERROR] Python 3.14.7 installation completed, but python.exe was not found.
   pause & exit /b 1
 )
-%PY% -c "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)" || (
-  echo [ERROR] Python 3.10 or newer is required. Your version:
-  %PY% --version
+%PY_CMD% -c "import sys; sys.exit(0 if sys.version_info[:3] == (3,14,7) else 1)" || (
+  echo [ERROR] Python 3.14.7 is required. Detected:
+  %PY_CMD% --version
   pause & exit /b 1
 )
-echo [OK] Python found:
-%PY% --version
+echo [OK] Python runtime:
+%PY_CMD% --version
 
 rem ---- 2. Virtual environment
 if not exist ".venv\Scripts\python.exe" (
   echo Creating virtual environment...
-  %PY% -m venv .venv || ( echo [ERROR] Could not create the virtual environment. & pause & exit /b 1 )
+  %PY_CMD% -m venv .venv || ( echo [ERROR] Could not create the virtual environment. & pause & exit /b 1 )
 )
 call ".venv\Scripts\activate.bat"
 
