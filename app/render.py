@@ -5,6 +5,11 @@ from . import core, captions, dust as dustgen
 from .core import StudioError, Cancelled
 
 NOWIN = 0x08000000 if os.name == "nt" else 0
+
+
+class RenderStartupTimeout(Exception):
+    """FFmpeg did not create its output promptly after launch."""
+    pass
 _still_cache_lock = threading.RLock()
 RES = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
 XFADE = {"fade": "fade", "dissolve": "dissolve", "wipeleft": "wipeleft", "wiperight": "wiperight",
@@ -146,47 +151,108 @@ def duration(path):
 _sil = {}
 
 
-def silences(path, noise_db=-35, min_dur=0.08):
-    """[(start, end)] of silent stretches in an audio file (FFmpeg silencedetect), cached."""
+def silences(path, noise_db=-35, min_dur=0.08, ctl=None):
+    """[(start, end)] of silent stretches in an audio file (FFmpeg silencedetect), cached and cancellable."""
+    if ctl:
+        ctl.check()
     st = os.stat(path)
     key = (path, st.st_size, st.st_mtime_ns)
     if key not in _sil:
-        r = _run([tool("ffmpeg"), "-hide_banner", "-nostats", "-i", path, "-af", f"silencedetect=noise={noise_db}dB:d={min_dur}", "-f", "null", "-"], timeout=300)
-        starts = [float(x) for x in re.findall(r"silence_start: (-?[0-9.]+)", r.stderr)]
-        ends = [float(x) for x in re.findall(r"silence_end: (-?[0-9.]+)", r.stderr)]
-        _sil[key] = list(zip(starts, ends))  # a trailing unmatched start (silence until EOF) is ignored
+        args = [tool("ffmpeg"), "-hide_banner", "-nostats", "-i", path,
+                "-af", f"silencedetect=noise={noise_db}dB:d={min_dur}",
+                "-f", "null", "-"]
+        p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
+        if ctl:
+            ctl.reg(p)
+        try:
+            while True:
+                try:
+                    _, stderr = p.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if ctl:
+                        ctl.check()
+            if ctl:
+                ctl.check()
+        except BaseException:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+                    p.wait()
+            try:
+                p.communicate()
+            except Exception:
+                pass
+            raise
+        starts = [float(x) for x in re.findall(r"silence_start: (-?[0-9.]+)", stderr)]
+        ends = [float(x) for x in re.findall(r"silence_end: (-?[0-9.]+)", stderr)]
+        _sil[key] = list(zip(starts, ends))  # trailing unmatched start is ignored
+    if ctl:
+        ctl.check()
     return _sil[key]
 
 
 # ---------------------------------------------------------------- process runner
-def run_ffmpeg(args, cwd, logfile, total, on_progress=None, reg=None, stall=600):
-    """Run FFmpeg, stream -progress, write stderr to logfile. Returns return code."""
+def run_ffmpeg(args, cwd, logfile, total, on_progress=None, reg=None, stall=600,
+                startup_file=None, startup_timeout=15):
+    """Run FFmpeg and optionally require its output file to appear after launch."""
     with open(logfile, "ab") as lf:
         lf.write(("\n$ " + subprocess.list2cmdline(args) + "\n").encode("utf-8", "replace"))
         lf.flush()
-        p = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=lf, text=True, creationflags=NOWIN,
-                             stdin=subprocess.DEVNULL)
-        if reg:
-            reg(p)
-        last = [time.time()]
+        p = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=lf, text=True,
+                             creationflags=NOWIN, stdin=subprocess.DEVNULL)
+        if reg: reg(p)
+        launched_at = time.monotonic()
+        last_progress = [time.time()]
+        last_out_time = [-1]
         done = threading.Event()
-
+        startup_timed_out = [False]
         def watchdog():
-            while not done.wait(5):
-                if time.time() - last[0] > stall:
-                    lf.write(b"\n[studio] FFmpeg stalled - killed by watchdog\n")
-                    p.kill()
-                    return
+            last_stall_check = time.monotonic()
+            while not done.wait(0.25):
+                now = time.monotonic()
+                if startup_file is not None and not Path(startup_file).exists():
+                    if p.poll() is None and now - launched_at >= startup_timeout:
+                        startup_timed_out[0] = True
+                        lf.write((f"\n[studio] FFmpeg did not create render output within {startup_timeout}s; terminating startup attempt\n").encode("utf-8", "replace"))
+                        lf.flush()
+                        try: p.kill()
+                        except OSError: pass
+                        return
+                if now - last_stall_check >= 5:
+                    last_stall_check = now
+                    if time.time() - last_progress[0] > stall:
+                        lf.write(b"\n[studio] FFmpeg output time stopped advancing - killed by watchdog\n")
+                        lf.flush()
+                        try: p.kill()
+                        except OSError: pass
+                        return
         threading.Thread(target=watchdog, daemon=True).start()
         try:
             for line in p.stdout:
-                last[0] = time.time()
                 m = re.match(r"out_time_(?:us|ms)=(\d+)", line)
-                if m and on_progress and total:
-                    on_progress(min(0.99, int(m.group(1)) / 1e6 / total))
+                if m:
+                    out_time = int(m.group(1))
+                    if out_time > last_out_time[0]:
+                        last_out_time[0] = out_time
+                        last_progress[0] = time.time()
+                    if on_progress and total: on_progress(min(0.99, out_time / 1e6 / total))
         finally:
             p.wait()
             done.set()
+        if startup_file is not None and not Path(startup_file).exists():
+            reason = f"within {startup_timeout} seconds" if startup_timed_out[0] else f"(FFmpeg exited with code {p.returncode})"
+            raise RenderStartupTimeout(f"FFmpeg did not create {Path(startup_file).name} {reason}")
     return p.returncode
 
 
@@ -665,7 +731,17 @@ def render(P, S, work, out_part, ctl, logfile, rng=None, on_progress=None):
                 "-threads", str(cpu_threads), *encoder_args(S, enc),
                 "-pix_fmt", "yuv420p", "-r", str(S.video.fps), "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
                 "-movflags", "+faststart", "-t", f"{T:.3f}", "-f", "mp4", str(out_part)]
-        rc = run_ffmpeg(args, str(work), logfile, T, on_progress, ctl.reg)
+        try:
+            rc = run_ffmpeg(args, str(work), logfile, T, on_progress, ctl.reg,
+                            startup_file=out_part, startup_timeout=15)
+        except RenderStartupTimeout:
+            if ctl.cancelled():
+                raise Cancelled(ctl.cancelled())
+            if enc:
+                core.log("warn", P["proj"]["name"], "render_startup_timeout",
+                         f"GPU encoder {enc} did not create output within 15 seconds; retrying on CPU")
+                continue
+            raise
         if ctl.cancelled():
             raise Cancelled(ctl.cancelled())
         if rc == 0:

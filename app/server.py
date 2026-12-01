@@ -10,6 +10,7 @@ from .core import StudioError
 STATIC = core.ROOT / "static"
 MEDIA_EXT = scan.IMG_EXT | scan.VOICE_EXT | scan.MUSIC_EXT | {".mp4", ".mp3"}
 ROUTES = {}
+_api_lock = threading.RLock()
 
 
 def route(method, path):
@@ -549,8 +550,13 @@ class Handler(BaseHTTPRequestHandler):
             core.log("error", "", "unexpected", f"API error on {u.path}: {e}", __import__("traceback").format_exc())
             self._send(500, {"error": f"Internal error: {e}"})
 
-    def do_GET(self): self._dispatch("GET")
-    def do_POST(self): self._dispatch("POST")
+    def do_GET(self):
+        with _api_lock:
+            self._dispatch("GET")
+
+    def do_POST(self):
+        with _api_lock:
+            self._dispatch("POST")
 
 
 _instance_lock_handle = None

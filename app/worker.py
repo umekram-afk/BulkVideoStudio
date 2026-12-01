@@ -48,13 +48,50 @@ class Ctl:
     def __init__(self):
         self.proc, self.flag = None, None
         self.lock = threading.Lock()
+        self._terminating = set()
+
+    def _stop_process(self, proc):
+        if proc is None:
+            return
+        with self.lock:
+            if proc.poll() is not None or proc in self._terminating:
+                return
+            self._terminating.add(proc)
+        try:
+            proc.terminate()
+        except OSError:
+            with self.lock:
+                self._terminating.discard(proc)
+            return
+
+        def force_kill_if_needed():
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.2)
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            finally:
+                with self.lock:
+                    self._terminating.discard(proc)
+
+        threading.Thread(
+            target=force_kill_if_needed,
+            name="ffmpeg-stop-escalation",
+            daemon=True,
+        ).start()
 
     def reg(self, p):
         with self.lock:
             self.proc = p
             cancelled = self.flag is not None
-        if cancelled and p.poll() is None:
-            p.terminate()
+        if cancelled:
+            self._stop_process(p)
 
     def cancelled(self):
         with self.lock:
@@ -71,11 +108,7 @@ class Ctl:
             if self.flag is None:
                 self.flag = reason
             proc = self.proc
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        self._stop_process(proc)
 
 
 class Manager:
@@ -90,6 +123,7 @@ class Manager:
         self.changed = threading.Condition(self.lock)
         self.ctls = {}
         self.deferred = {}
+        self.startup_retries = {}
         self.paused = bool(core.kv_get("paused", False))
         self.resetting = False
         self.stopping = False
@@ -207,26 +241,45 @@ class Manager:
             try:
                 now = time.time()
                 reason = ctl.cancelled()
-                if reason in ("stop", "shutdown", "skip"):
+                if isinstance(exc, render.RenderStartupTimeout) and reason not in ("stop", "shutdown", "skip"):
+                    with self.changed:
+                        if self.resetting or self.stopping or self.stop_evt.is_set():
+                            retry_allowed = False
+                            attempts = self.startup_retries.get(path, 0)
+                        else:
+                            attempts = self.startup_retries.get(path, 0) + 1
+                            self.startup_retries[path] = attempts
+                            retry_allowed = attempts <= 2
+                        if retry_allowed:
+                            core.db("UPDATE projects SET status='pending', category='render_startup_timeout_retry', "
+                                    "message=?, progress=0, queued_at=?, started_at=NULL, finished_at=NULL, "
+                                    "elapsed=NULL, updated=? WHERE path=? AND status='processing'",
+                                    (f"FFmpeg output did not appear within 15 seconds; automatic retry {attempts}/2 queued", now, now, path))
+                            core.log("warn", Path(path).name, "render_startup_timeout",
+                                     f"Requeued this project only (automatic retry {attempts}/2)")
+                        else:
+                            self.startup_retries.pop(path, None)
+                            core.db("UPDATE projects SET status='failed', category='render_startup_timeout', "
+                                    "message=?, progress=0, finished_at=?, elapsed=CASE WHEN started_at "
+                                    "IS NOT NULL THEN ?-started_at END, updated=? WHERE path=? AND status='processing'",
+                                    (f"FFmpeg did not create the render output within 15 seconds after three attempts: {exc}", now, now, now, path))
+                            core.log("error", Path(path).name, "render_startup_timeout",
+                                     f"Project failed after three startup attempts: {exc}")
+                elif reason in ("stop", "shutdown", "skip"):
+                    self.startup_retries.pop(path, None)
                     status = "skipped" if reason == "skip" else ("pending" if reason == "shutdown" else "ready")
                     message = "Skipped by user" if reason == "skip" else ("Cancelled" if reason == "stop" else "")
-                    core.db(
-                        "UPDATE projects SET status=?, message=?, progress=0, queued_at=NULL, "
-                        "started_at=NULL, finished_at=NULL, elapsed=NULL, updated=? "
-                        "WHERE path=? AND status='processing'",
-                        (status, message, now, path),
-                    )
+                    core.db("UPDATE projects SET status=?, message=?, progress=0, queued_at=NULL, "
+                            "started_at=NULL, finished_at=NULL, elapsed=NULL, updated=? "
+                            "WHERE path=? AND status='processing'", (status, message, now, path))
                 else:
-                    core.db(
-                        "UPDATE projects SET status='failed', category='worker_failure', "
-                        "message=?, progress=0, finished_at=?, elapsed=CASE WHEN started_at "
-                        "IS NOT NULL THEN ?-started_at END, updated=? "
-                        "WHERE path=? AND status='processing'",
-                        (f"Worker stopped unexpectedly: {type(exc).__name__}: {exc}", now, now, now, path),
-                    )
-                core.log("error", Path(path).name, "worker_failure",
-                         f"Job wrapper recovered from {type(exc).__name__}: {exc}",
-                         traceback.format_exc())
+                    self.startup_retries.pop(path, None)
+                    core.db("UPDATE projects SET status='failed', category='worker_failure', message=?, "
+                            "progress=0, finished_at=?, elapsed=CASE WHEN started_at IS NOT NULL "
+                            "THEN ?-started_at END, updated=? WHERE path=? AND status='processing'",
+                            (f"Worker stopped unexpectedly: {type(exc).__name__}: {exc}", now, now, now, path))
+                    core.log("error", Path(path).name, "worker_failure",
+                             f"Job wrapper recovered from {type(exc).__name__}: {exc}", traceback.format_exc())
             except Exception:
                 pass
         finally:
@@ -366,7 +419,7 @@ class Manager:
             self.changed.notify_all()
         return True
 
-    def _wait_for_idle(self, include_preview=False, timeout=180):
+    def _wait_for_idle(self, include_preview=False, timeout=180, threads=()):
         deadline = time.monotonic() + timeout
         with self.changed:
             while self.ctls or (include_preview and _preview_ctl[0] is not None):
@@ -374,21 +427,29 @@ class Manager:
                 if remaining <= 0:
                     raise StudioError(
                         "render_failure",
-                        "Background work did not stop in time. No project data was deleted; wait and try again."
+                        "Background work did not stop in time. No project data or files were reset; wait and try again."
                     )
                 self.changed.wait(timeout=min(0.25, remaining))
 
+        # Join workers captured when reset began. They remove themselves from
+        # job_threads only after their final database writes.
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StudioError("render_failure", "A background worker did not exit in time. No project data or files were reset; wait and try again.")
+            thread.join(timeout=remaining)
+            if thread.is_alive():
+                raise StudioError("render_failure", "A background worker did not exit in time. No project data or files were reset; wait and try again.")
+
     def reset_all(self, delete_videos=False):
         with self.changed:
+            if self.resetting:
+                raise StudioError("render_failure", "A reset is already in progress.")
+            was_paused = self.paused
+            was_stopping = self.stopping
             self.resetting = True
             self.deferred.clear()
-            now = time.time()
-            core.kv_set("batch_end", now)
-            core.db(
-                "UPDATE projects SET status='ready', message='Resetting', progress=0, "
-                "queued_at=NULL, started_at=NULL, finished_at=NULL, elapsed=NULL, updated=? "
-                "WHERE status='pending'", (now,)
-            )
+            worker_threads = list(self.job_threads)
             for ctl in list(self.ctls.values()):
                 ctl.cancel("stop")
             preview = _preview_ctl[0]
@@ -398,13 +459,17 @@ class Manager:
 
         reset_complete = False
         try:
-            self._wait_for_idle(include_preview=True, timeout=120)
+            self._wait_for_idle(
+                include_preview=True,
+                timeout=120,
+                threads=worker_threads,
+            )
             with self.changed:
                 removed = 0
                 if delete_videos:
                     settings = core.load_settings()
                     extra = Path(settings["paths"]["extra_output"]).expanduser() if settings["paths"]["extra_output"] else None
-                    suffix = re.sub(r"[^\\w.\\-]", "_", settings["output"]["suffix"])
+                    suffix = re.sub(r"[^\w.\-]", "_", settings["output"]["suffix"])
                     rows = core.db("SELECT path,name,output FROM projects")
                     candidates = set()
 
@@ -456,27 +521,33 @@ class Manager:
                             "\\n".join(failures[:20])
                         )
 
-                core.db("DELETE FROM projects")
-                core.db("DELETE FROM logs")
-                core.db("DELETE FROM kv")
+                # Back up the old DB, create a fresh schema, and restore presets.
+                # settings.json is separate and remains unchanged.
+                core.recreate_database()
                 self.paused = False
+
+                # Temporary/cache cleanup is best effort after the DB reset.
                 for folder in ("tmp", "thumbs", "cache", "previews", "transcripts", "logs"):
                     target = core.DATA / folder
-                    for item in target.glob("*"):
-                        if item.is_dir():
-                            shutil.rmtree(item, ignore_errors=True)
-                        else:
-                            item.unlink(missing_ok=True)
+                    try:
+                        for item in target.glob("*"):
+                            try:
+                                if item.is_dir():
+                                    shutil.rmtree(item, ignore_errors=True)
+                                else:
+                                    item.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    except OSError:
+                        pass
                 reset_complete = True
                 return removed
         finally:
             with self.changed:
                 self.resetting = False
-                self.paused = False
-                self.stopping = False
+                self.paused = False if reset_complete else was_paused
+                self.stopping = False if reset_complete else was_stopping
                 self.deferred.clear()
-                if not reset_complete:
-                    core.kv_set("paused", False)
                 self.changed.notify_all()
 
     def cancel(self, path, reason="cancel"):
@@ -526,7 +597,11 @@ class Manager:
                     f"could be saved (current status: {saved[0]['status'] if saved else 'missing'})."
                 )
             core.log("info", name, "", f"Completed in {elapsed:.1f}s -> {output.name}")
+            self.startup_retries.pop(path, None)
+        except render.RenderStartupTimeout:
+            raise
         except Cancelled as exc:
+            self.startup_retries.pop(path, None)
             core.log("warn", name, "cancelled", f"Cancellation received: {exc.reason}")
             if exc.reason == "skip":
                 status, message = "skipped", "Skipped by user"
@@ -545,8 +620,10 @@ class Manager:
             )
             core.log("warn", name, "", f"Job {exc.reason}")
         except StudioError as exc:
+            self.startup_retries.pop(path, None)
             self._fail(path, name, exc.category, exc.message, exc.detail)
         except Exception as exc:
+            self.startup_retries.pop(path, None)
             self._fail(path, name, "unexpected",
                        f"{type(exc).__name__}: {exc}", traceback.format_exc())
 

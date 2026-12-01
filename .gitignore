@@ -1,3 +1,8 @@
 data/
+backup/
+%DST%/
 .github/
 .venv/
+
+
+

@@ -199,7 +199,7 @@ def build_plan(path, S, ov=None, transcribe=True, music=True, record_music=False
     twords = tr["words"] if tr else []
     if twords and voice:  # keep word times in step with the real audio (pauses measured with silencedetect)
         try:
-            twords = captions.refine_words(twords, render.silences(voice))
+            twords = captions.refine_words(twords, render.silences(voice, ctl=ctl))
         except Exception:
             pass
     Tv = vdur if voice else len(images) * S.video.image_seconds

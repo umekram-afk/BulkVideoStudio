@@ -312,6 +312,86 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 """
 
 
+def recreate_database():
+    """Back up the current database, create a fresh schema, and restore presets."""
+    global _conn
+    with _dblock:
+        backup_dir = ROOT / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1000000:06d}"
+        backup_file = backup_dir / f"studio-before-reset-{stamp}.sqlite3"
+
+        # Ensure there is an open, initialized database connection.
+        if _conn is None:
+            _conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
+            _conn.row_factory = sqlite3.Row
+            _conn.execute("PRAGMA journal_mode=WAL")
+            _conn.executescript(DDL)
+
+        _conn.execute("PRAGMA wal_checkpoint(FULL)")
+        backup_conn = sqlite3.connect(str(backup_file))
+        try:
+            _conn.backup(backup_conn)
+        finally:
+            backup_conn.close()
+
+        _conn.close()
+        _conn = None
+        fresh = None
+
+        try:
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(DB_FILE) + suffix).unlink(missing_ok=True)
+
+            fresh = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
+            fresh.row_factory = sqlite3.Row
+            fresh.execute("PRAGMA journal_mode=WAL")
+            fresh.executescript(DDL)
+
+            columns = {row[1] for row in fresh.execute("PRAGMA table_info(projects)")}
+            for column in ("started_at", "finished_at", "elapsed", "video_seconds"):
+                if column not in columns:
+                    fresh.execute(f"ALTER TABLE projects ADD COLUMN {column} REAL")
+
+            old = sqlite3.connect(str(backup_file))
+            try:
+                presets = old.execute(
+                    "SELECT name, data, updated FROM presets"
+                ).fetchall()
+            finally:
+                old.close()
+
+            fresh.executemany(
+                "INSERT INTO presets(name, data, updated) VALUES (?, ?, ?)",
+                presets,
+            )
+            fresh.commit()
+            _conn = fresh
+            return str(backup_file)
+
+        except Exception:
+            if fresh is not None:
+                try:
+                    fresh.close()
+                except Exception:
+                    pass
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(DB_FILE) + suffix).unlink(missing_ok=True)
+
+            restored = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
+            source = sqlite3.connect(str(backup_file))
+            try:
+                source.backup(restored)
+            finally:
+                source.close()
+                restored.close()
+
+            _conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
+            _conn.row_factory = sqlite3.Row
+            _conn.execute("PRAGMA journal_mode=WAL")
+            raise
+
+
 def db(sql, args=()):
     global _conn
     with _dblock:
