@@ -59,19 +59,13 @@ if errorlevel 1 (
 )
 echo [OK] Python packages installed.
 
-rem ---- 4. FFmpeg
-set "FF=0"
-where ffmpeg >nul 2>nul && where ffprobe >nul 2>nul && set "FF=1"
-if exist "ffmpeg\bin\ffmpeg.exe" if exist "ffmpeg\bin\ffprobe.exe" set "FF=1"
-if "%FF%"=="1" (
-  echo [OK] FFmpeg found.
-) else (
-  echo.
-  echo [ACTION NEEDED] FFmpeg was not found. Install it with ONE of these options:
-  echo   A^) Open a terminal and run:   winget install Gyan.FFmpeg      ^(then open a NEW terminal^)
-  echo   B^) Download "ffmpeg-release-full.7z" from https://www.gyan.dev/ffmpeg/builds/
-  echo      and unpack it so that this file exists:  %~dp0ffmpeg\bin\ffmpeg.exe
-  echo   Then run setup.bat again to confirm.
+rem ---- 4. FFmpeg (full build with libass for captions)
+echo Checking FFmpeg and libass support...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $root=(Get-Location).Path; $bin=Join-Path $root 'ffmpeg\bin'; $exe=Join-Path $bin 'ffmpeg.exe'; $probe=Join-Path $bin 'ffprobe.exe'; $valid=$false; if ((Test-Path $exe) -and (Test-Path $probe)) { $conf=(& $exe -hide_banner -buildconf 2>&1 | Out-String); if ($conf -match '--enable-libass') { $valid=$true } }; if (-not $valid) { if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { throw 'Windows winget is unavailable. Install App Installer, then rerun setup.bat.' }; Write-Host 'Installing the official Gyan full FFmpeg build (includes libass)...'; & winget install --id Gyan.FFmpeg --exact --silent --accept-package-agreements --accept-source-agreements; if ($LASTEXITCODE -ne 0) { throw 'winget could not install Gyan FFmpeg.' }; $found=$null; $links=Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'; if (Test-Path (Join-Path $links 'ffmpeg.exe')) { $found=(Get-Item (Join-Path $links 'ffmpeg.exe')).Target }; if (-not $found) { $pkgroot=Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'; $found=(Get-ChildItem $pkgroot -Filter ffmpeg.exe -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Gyan.FFmpeg' } | Select-Object -First 1 -ExpandProperty FullName) }; if (-not $found -or -not (Test-Path $found)) { $found=(Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source }; if (-not $found -or -not (Test-Path $found)) { throw 'FFmpeg was installed but ffmpeg.exe could not be located.' }; $sourceDir=Split-Path $found -Parent; $sourceProbe=Join-Path $sourceDir 'ffprobe.exe'; if (-not (Test-Path $sourceProbe)) { throw 'The installed FFmpeg package does not contain ffprobe.exe.' }; New-Item -ItemType Directory -Force -Path $bin | Out-Null; Copy-Item $found $exe -Force; Copy-Item $sourceProbe $probe -Force; $conf=(& $exe -hide_banner -buildconf 2>&1 | Out-String); if ($conf -notmatch '--enable-libass') { Remove-Item $exe,$probe -Force -ErrorAction SilentlyContinue; throw 'Installed FFmpeg does not include libass; captions would not work.' } }; $filters=(& $exe -hide_banner -filters 2>&1 | Out-String); if ($filters -notmatch '(?m)\bsubtitles\b') { throw 'FFmpeg libass subtitles filter was not detected.' }; Write-Host '[OK] Full FFmpeg installed locally with libass subtitles support.'"
+if errorlevel 1 (
+  echo [ERROR] FFmpeg with libass could not be installed or verified.
+  echo Install App Installer (winget) and run setup.bat again.
+  pause & exit /b 1
 )
 
 rem ---- 5. Optional pieces
