@@ -1,3 +1,3 @@
-# Install faster-whisper from PyPI so Git is not required.
-faster-whisper==1.2.1
+# Use the upstream compatibility fix for PyAV 19 without requiring Git.
+faster-whisper @ https://github.com/SYSTRAN/faster-whisper/archive/2ce7f9d.zip
 av==19.0.2
