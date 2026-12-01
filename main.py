@@ -1,5 +1,7 @@
 """Entry point: python main.py [--port 8765] [--no-browser]"""
 import argparse
+import os
+import sys
 from app.server import serve
 
 if __name__ == "__main__":
@@ -8,7 +10,12 @@ if __name__ == "__main__":
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
     open_browser = not a.no_browser
+
     while serve(a.port, open_browser):
-        # A queued batch requested a controlled restart after a project finished.
-        # Keep the existing browser tab; it reconnects to the same local URL.
-        open_browser = False
+        # Replace the Python process completely. Startup then runs the same
+        # recovery path used after a manual restart, re-queuing any interrupted
+        # 'processing' row before the next batch worker is started.
+        args = [sys.executable, *sys.argv]
+        if "--no-browser" not in args:
+            args.append("--no-browser")
+        os.execv(sys.executable, args)
